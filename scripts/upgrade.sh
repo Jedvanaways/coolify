@@ -56,6 +56,36 @@ pull_image() {
     done
 }
 
+# Some Docker versions (e.g. 27.5.1) store an auto-assigned IPv6 gateway with its prefix (fde4:...::1/64).
+# docker compose and Traefik cannot parse that, so every compose up on the network fails with ParseAddr.
+# Recreate the network with the same subnets and explicit bare gateways, which Docker stores verbatim.
+fix_coolify_network_gateway() {
+    local ipam
+    ipam=$(docker network inspect coolify --format '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{println}}{{end}}' 2>/dev/null)
+    if ! echo "$ipam" | awk '$2 ~ /\//' | grep -q .; then
+        return 0
+    fi
+    if [ -n "$(docker network inspect coolify --format '{{range .Containers}}{{.Name}} {{end}}' 2>/dev/null)" ]; then
+        log "Network 'coolify' has a gateway with a prefix length but containers are attached, leaving it unchanged"
+        return 0
+    fi
+    log "Network 'coolify' has a gateway with a prefix length, recreating it with explicit gateways..."
+    local args=()
+    local subnet gateway
+    while read -r subnet gateway; do
+        [ -z "$subnet" ] && continue
+        args+=(--subnet "$subnet")
+        [ -n "$gateway" ] && args+=(--gateway "${gateway%%/*}")
+    done <<<"$ipam"
+    docker network rm coolify >/dev/null 2>&1
+    if docker network create --attachable --ipv6 "${args[@]}" coolify >/dev/null 2>&1; then
+        log "Network 'coolify' recreated with explicit gateways"
+    else
+        docker network create --attachable coolify >/dev/null 2>&1
+        log "Network 'coolify' recreated without IPv6"
+    fi
+}
+
 echo ""
 echo "=========================================="
 echo "   Coolify Upgrade - ${DATE}"
@@ -192,6 +222,7 @@ if ! docker network inspect coolify >/dev/null 2>&1; then
 else
     log "Network 'coolify' already exists"
 fi
+fix_coolify_network_gateway
 
 mkdir -p /data/coolify/images/{avatars,project-icons}
 chown -R 9999:root /data/coolify/images
